@@ -62,8 +62,14 @@ test.describe('Vimeo', () => {
 
     const container = page.locator('.grab-everything-container[data-media-url^="blob:"]').first();
     await expect(container).toBeAttached({ timeout: 30_000 });
+    // Download falls back to recording the MediaSource stream: the first click
+    // starts recording, the second click stops it and saves the .webm.
+    const button = container.locator('.grab-everything-button').first();
+    await button.dispatchEvent('click');
+    await expect(button).toHaveText('Stop & Save', { timeout: 15_000 });
+    await page.waitForTimeout(3000);
     const downloadPromise = page.waitForEvent('download', { timeout: 60_000 });
-    await container.locator('.grab-everything-button').first().dispatchEvent('click');
+    await button.dispatchEvent('click');
     await downloadPromise;
   });
 

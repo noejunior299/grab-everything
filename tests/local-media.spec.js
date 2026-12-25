@@ -471,3 +471,30 @@ test.describe('recording quality', () => {
       .toEqual({ recordVideoBitrate: 16000000 });
   });
 });
+
+test.describe('MediaSource (MSE) videos (#14)', () => {
+  const MSE_PAGE = 'http://localhost:8907/mse-video.html';
+
+  test('Download on an MSE blob: video records the player and saves a webm', async ({ page }) => {
+    const errors = collectExtensionErrors(page);
+    await page.goto(MSE_PAGE);
+    await page.evaluate(() => window.makeMseVideo());
+    expect(await page.evaluate(() => window.mseFetchFailed)).toBe(true);
+
+    const button = page.locator('.grab-everything-container[data-media-url^="blob:"] .grab-everything-button').first();
+    await expect(button).toHaveText('Download');
+    await button.click();
+    // The blob: URL is a MediaSource, so Download falls back to recording.
+    await expect(button).toHaveText('Stop & Save');
+
+    await page.waitForTimeout(1200);
+    const downloadPromise = page.waitForEvent('download', { timeout: 15_000 });
+    await button.click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toMatch(/^video_\d+\.webm$/);
+    const file = await download.path();
+    expect(require('fs').statSync(file).size).toBeGreaterThan(500);
+    await expect(button).toHaveText('Download');
+    expect(errors).toEqual([]);
+  });
+});
