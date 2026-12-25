@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Validate manifest and JavaScript syntax
+        run: node scripts/validate.mjs
+      - name: Package the extension
+        run: node scripts/package.mjs
+      - name: Check the packaged archive
+        run: |
+          zip=$(ls dist/grab-everything-*.zip)
+          unzip -l "$zip"
+          unzip -l "$zip" | grep -q ' manifest.json$'
+          if unzip -Z1 "$zip" | grep -Eq '^(tests|node_modules|\.github)/'; then
+            echo "Archive contains files that are not part of the extension"
+            exit 1
+          fi

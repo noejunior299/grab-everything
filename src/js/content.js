@@ -43,7 +43,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ media: [...detectedMedia.values()] });
     }
     if (message.action === 'downloadMedia') {
-        handleDownload(message.url);
+        handleDownload(message.url, downloadButtonForUrl(message.url), mediaElementForUrl(message.url));
     }
     if (message.action === 'captureStateChanged') {
         setCaptureStateUI(message.active);
@@ -294,26 +294,26 @@ function createButtonContainer(element, { hoverOnly = false } = {}) {
     return toolbar;
 }
 
-async function handleDownload(url, button) {
+async function handleDownload(url, button, element) {
     log(`Handling download for: ${url}`);
     let blob, filename;
 
     try {
         if (url.startsWith('blob:')) {
-            try {
-                const response = await fetch(url);
-                blob = await response.blob();
-            } catch (e) {
-                log('Direct fetch failed, trying ArrayBuffer fallback');
-                const arrayBuffer = await new Promise((resolve, reject) => {
-                    const xhr = new XMLHttpRequest();
-                    xhr.open('GET', url, true);
-                    xhr.responseType = 'arraybuffer';
-                    xhr.onload = () => resolve(xhr.response);
-                    xhr.onerror = reject;
-                    xhr.send();
-                });
-                blob = new Blob([arrayBuffer]);
+            // A second click on a Download button that is recording an MSE
+            // stream stops the recording and saves it (#14).
+            if (button && downloadRecordings.has(button)) {
+                downloadRecordings.get(button).stop();
+                return;
+            }
+            blob = await readBlobUrl(url);
+            if (!blob) {
+                // MediaSource players (YouTube, Vimeo, HLS/DASH) expose a blob:
+                // URL that is a stream handle, not a stored Blob, so it cannot
+                // be fetched. Record the playing element instead (#14).
+                const media = element || mediaElementForUrl(url);
+                if (await startDownloadRecording(media, button)) return;
+                throw new Error('blob: URL is not a downloadable Blob');
             }
             filename = `blob_${Date.now()}.${getFileExtension(blob.type)}`;
         } else if (url.startsWith('data:')) {
@@ -342,6 +342,120 @@ async function handleDownload(url, button) {
         log('Error:', error);
         showButtonError(button);
     }
+}
+
+
+// Reads a blob: URL that points at a stored Blob. Returns null when the URL
+// is a MediaSource handle or has been revoked (fetch and XHR both fail).
+async function readBlobUrl(url) {
+    try {
+        const response = await fetch(url);
+        return await response.blob();
+    } catch (e) {
+        log('Direct fetch failed, trying ArrayBuffer fallback');
+    }
+    try {
+        const arrayBuffer = await new Promise((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('GET', url, true);
+            xhr.responseType = 'arraybuffer';
+            xhr.onload = () => resolve(xhr.response);
+            xhr.onerror = () => reject(new Error('XHR failed'));
+            xhr.send();
+        });
+        if (!arrayBuffer || arrayBuffer.byteLength === 0) return null;
+        return new Blob([arrayBuffer]);
+    } catch (e) {
+        return null;
+    }
+}
+
+function mediaElementForUrl(url) {
+    if (!url) return null;
+    return [...document.querySelectorAll('video, audio')].find((el) => mediaUrlOf(el) === url) || null;
+}
+
+function downloadButtonForUrl(url) {
+    const media = mediaElementForUrl(url);
+    const container = media && placedButtons.get(media);
+    return container?.shadowRoot?.querySelector('.grab-everything-button.primary') || null;
+}
+
+// Download buttons that are currently recording an unfetchable blob: stream.
+const downloadRecordings = new WeakMap();
+
+// Fallback for MSE blob: URLs (#14): capture the decoded media element and
+// record it. The first click starts recording; the next click (or the end of
+// the media) stops it and downloads a .webm. Returns false when the element
+// cannot be recorded, so the caller can show the usual failure state.
+async function startDownloadRecording(media, button) {
+    if (!media || !/^(VIDEO|AUDIO)$/.test(media.tagName)) return false;
+    if (media.error || media.readyState === 0) return false;
+    if (typeof media.captureStream !== 'function' || typeof MediaRecorder === 'undefined') return false;
+
+    let stream;
+    try {
+        stream = media.captureStream();
+    } catch (error) {
+        log('captureStream failed:', error);
+        return false;
+    }
+    if (!stream.getTracks().some((track) => track.readyState === 'live')) return false;
+
+    const settings = await chrome.storage.sync.get('recordVideoBitrate');
+    const chunks = [];
+    let recorder;
+    try {
+        recorder = new MediaRecorder(stream, recorderOptions(settings.recordVideoBitrate));
+    } catch (error) {
+        log('MediaRecorder failed:', error);
+        return false;
+    }
+
+    const control = button || null;
+    recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) chunks.push(event.data);
+    };
+    recorder.onstop = () => {
+        media.removeEventListener('ended', stop);
+        if (control) {
+            downloadRecordings.delete(control);
+            control.classList.remove('recording');
+            control.textContent = 'Download';
+        }
+        if (!chunks.length) {
+            showButtonError(control);
+            return;
+        }
+        const blob = new Blob(chunks, { type: recorder.mimeType || 'video/webm' });
+        const objectUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = objectUrl;
+        a.download = `video_${Date.now()}.webm`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
+    };
+
+    function stop() {
+        if (recorder.state === 'recording') recorder.stop();
+    }
+
+    recorder.start();
+    if (control) {
+        downloadRecordings.set(control, recorder);
+        control.textContent = 'Stop & Save';
+        control.classList.add('recording');
+        control.title = 'This player streams the video (MediaSource), so Download records it. Click to stop and save.';
+    }
+    media.addEventListener('ended', stop);
+    // Popup downloads have no button to stop the recording: save when the
+    // media ends, or after its remaining duration when that is known.
+    if (!control && Number.isFinite(media.duration) && media.duration > 0) {
+        const remainingMs = Math.max(0, (media.duration - media.currentTime) * 1000) + 500;
+        setTimeout(stop, remainingMs);
+    }
+    if (media.paused) media.play().catch(() => {});
+    return true;
 }
 
 // Brief "Failed" state on the button instead of an alert() on the page.
@@ -406,7 +520,7 @@ function addButtons(element) {
         downloadButton.onclick = (e) => {
             e.preventDefault();
             e.stopPropagation();
-            handleDownload(url, downloadButton);
+            handleDownload(mediaUrlOf(element) || url, downloadButton, element);
         };
         toolbar.appendChild(downloadButton);
     }
